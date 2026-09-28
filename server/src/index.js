@@ -1,38 +1,92 @@
 import express from 'express';
-import cors from 'cors';
 import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { db, bumpSchoolLit } from './db.js';
-import { requireAuth, register, login, issueToken, publicUser, userFromRequest, httpError } from './auth.js';
+import { rateLimit } from './ratelimit.js';
+import { TYPE_PRIORITY } from './schema.js';
+import {
+  requireAuth,
+  register,
+  login,
+  issueToken,
+  revokeToken,
+  publicUser,
+  userFromRequest,
+  httpError,
+} from './auth.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
-app.use(cors());
+// Render/Fly 等反代场景：按 X-Forwarded-For 取真实 IP，否则限流会全站共享额度
+app.set('trust proxy', 1);
+
+// 安全响应头（同源部署，无需 CORS）
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader(
+    'Content-Security-Policy',
+    "default-src 'self'; img-src 'self' data: https:; style-src 'self' 'unsafe-inline'"
+  );
+  next();
+});
 app.use(express.json({ limit: '1mb' }));
 
+// h 包装：兼容同步 handler 与 async handler，异常统一交给全局错误处理器
 const h = (fn) => (req, res, next) => {
   try {
-    fn(req, res, next);
+    Promise.resolve(fn(req, res, next)).catch(next);
   } catch (e) {
     next(e);
   }
 };
 const likeEscape = (s) => s.replace(/[\\%_]/g, (c) => '\\' + c);
+// 码点安全截断（避免从代理对中间截断产生乱码）
+const clip = (s, n) => [...String(s)].slice(0, n).join('');
+
+// 限流策略：登录/注册防爆破；写接口防刷屏
+const authLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  message: '尝试过于频繁，请 15 分钟后再试',
+});
+const writeLimiter = rateLimit({ windowMs: 60 * 1000, max: 30, message: '操作过于频繁，请稍后再试' });
+
+// ---------- 健康检查（放在 SPA 兜底之前） ----------
+app.get('/api/health', (req, res) => {
+  try {
+    db.prepare('SELECT 1 AS ok').get();
+    res.json({ ok: true });
+  } catch (e) {
+    console.error('健康检查失败:', e.message);
+    res.status(503).json({ error: '服务暂不可用' });
+  }
+});
 
 // ---------- 认证 ----------
 app.post(
   '/api/auth/register',
-  h((req, res) => {
-    const u = register(req.body || {});
+  authLimiter,
+  h(async (req, res) => {
+    const u = await register(req.body || {});
     res.json({ token: issueToken(u.id), user: publicUser(u) });
   })
 );
 app.post(
   '/api/auth/login',
-  h((req, res) => {
-    const u = login(req.body || {});
+  authLimiter,
+  h(async (req, res) => {
+    const u = await login(req.body || {});
     res.json({ token: issueToken(u.id), user: publicUser(u) });
+  })
+);
+app.post(
+  '/api/auth/logout',
+  requireAuth,
+  h((req, res) => {
+    revokeToken(req);
+    res.json({ ok: true });
   })
 );
 app.get(
@@ -84,19 +138,19 @@ app.get(
 app.get(
   '/api/schools/search',
   h((req, res) => {
-    const q = String(req.query.q || '').trim();
+    const q = String(req.query.q || '').trim().slice(0, 50);
     const type = String(req.query.type || '').trim();
     if (q.length < 1) return res.json({ results: [] });
     const like = `%${likeEscape(q)}%`;
     const prefix = `${likeEscape(q)}%`;
-    const params = [like, like, like, prefix, prefix, prefix];
+    // 占位符顺序：3×like → [type] → 3×prefix（type 过滤在 WHERE 尾部、prefix 在 ORDER BY）
+    const params = type ? [like, like, like, type, prefix, prefix, prefix] : [like, like, like, prefix, prefix, prefix];
     let sql = `SELECT q.qid, q.name_zh, q.name_en, q.name_native, q.country, q.type, q.lat, q.lng, q.lit_count,
         c.name_zh AS country_zh, c.name_en AS country_en
       FROM schools q LEFT JOIN countries c ON c.iso = q.country
       WHERE (q.name_zh LIKE ? ESCAPE '\\' OR q.name_en LIKE ? ESCAPE '\\' OR q.name_native LIKE ? ESCAPE '\\')`;
     if (type) {
       sql += ' AND q.type = ?';
-      params.push(type);
     }
     sql += ` ORDER BY CASE
         WHEN q.name_zh LIKE ? ESCAPE '\\' THEN 0
@@ -111,17 +165,28 @@ app.get(
 app.get(
   '/api/schools/bbox',
   h((req, res) => {
-    const s = Math.max(-90, Number(req.query.s) || 0);
-    const n = Math.min(90, Number(req.query.n) || 0);
-    const w = Number(req.query.w) || 0;
-    const e = Number(req.query.e) || 0;
-    if (!(s < n)) throw httpError(400, '无效的纬度范围');
-    const types = String(req.query.types || '').split(',').filter(Boolean);
+    const s = Number(req.query.s);
+    const n = Number(req.query.n);
+    const w = Number(req.query.w);
+    const e = Number(req.query.e);
+    if (![s, n, w, e].every(Number.isFinite)) throw httpError(400, '经纬度参数无效');
+    const sC = Math.max(-90, Math.min(90, s));
+    const nC = Math.max(-90, Math.min(90, n));
+    const wC = Math.max(-180, Math.min(180, w));
+    const eC = Math.max(-180, Math.min(180, e));
+    if (!(sC < nC)) throw httpError(400, '无效的纬度范围');
+    // 类型白名单过滤，防注入与脏参数；全被过滤时返回空而非静默不过滤
+    const typesParam = String(req.query.types || '')
+      .split(',')
+      .map((t) => t.trim())
+      .filter(Boolean);
+    const types = typesParam.filter((t) => TYPE_PRIORITY.includes(t));
     let sql = `SELECT q.qid, q.name_zh, q.name_en, q.name_native, q.country, q.type, q.lat, q.lng,
         c.name_zh AS country_zh, c.name_en AS country_en
       FROM schools q LEFT JOIN countries c ON c.iso = q.country
       WHERE q.lat BETWEEN ? AND ? AND q.lng BETWEEN ? AND ?`;
-    const params = [s, n, Math.min(w, e), Math.max(w, e)];
+    const params = [sC, nC, Math.min(wC, eC), Math.max(wC, eC)];
+    if (typesParam.length && !types.length) return res.json({ schools: [] });
     if (types.length) {
       sql += ` AND type IN (${types.map(() => '?').join(',')})`;
       params.push(...types);
@@ -167,22 +232,45 @@ app.post(
     const school = db.prepare('SELECT qid FROM schools WHERE qid = ?').get(school_qid);
     if (!school) throw httpError(404, '学校不存在');
     if (!ROLES.includes(role)) throw httpError(400, '身份参数不合法');
-    const y = (v) => (v === null || v === undefined || v === '' ? null : Math.round(Number(v)));
-    for (const [k, v] of [['class_year', class_year], ['start_year', start_year], ['end_year', end_year]]) {
-      const n = y(v);
-      if (n !== null && (n < 1800 || n > 2100)) throw httpError(400, `${k} 需在 1800-2100 之间`);
+    const y = (v) => {
+      if (v === null || v === undefined || v === '') return null;
+      const num = Number(v);
+      if (!Number.isFinite(num)) throw httpError(400, '年份需为有效数字');
+      return Math.round(num);
+    };
+    const classY = y(class_year);
+    const startY = y(start_year);
+    const endY = y(end_year);
+    for (const [k, v] of [
+      ['class_year', classY],
+      ['start_year', startY],
+      ['end_year', endY],
+    ]) {
+      if (v !== null && (v < 1800 || v > 2100)) throw httpError(400, `${k} 需在 1800-2100 之间`);
     }
     const dup = db
       .prepare('SELECT id FROM enrollments WHERE user_id = ? AND school_qid = ? AND class_year IS ?')
-      .get(req.user.id, school_qid, y(class_year));
+      .get(req.user.id, school_qid, classY);
     if (dup) throw httpError(409, '已登记过这段经历');
-    const info = db
-      .prepare(
-        `INSERT INTO enrollments (user_id, school_qid, class_year, role, start_year, end_year, note)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(req.user.id, school_qid, y(class_year), role, y(start_year), y(end_year), String(note).slice(0, 200));
-    bumpSchoolLit(school_qid, 1);
+    let info;
+    try {
+      // 事务保证「登记 + 点亮计数」原子一致；并发下撞唯一约束转 409
+      info = db.transaction(() => {
+        const r = db
+          .prepare(
+            `INSERT INTO enrollments (user_id, school_qid, class_year, role, start_year, end_year, note)
+             VALUES (?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run(req.user.id, school_qid, classY, role, startY, endY, clip(note, 200));
+        bumpSchoolLit(school_qid, 1);
+        return r;
+      })();
+    } catch (e) {
+      if (e && typeof e.code === 'string' && e.code.startsWith('SQLITE_CONSTRAINT')) {
+        throw httpError(409, '已登记过这段经历');
+      }
+      throw e;
+    }
     res.json({ id: Number(info.lastInsertRowid) });
   })
 );
@@ -203,7 +291,7 @@ app.get(
   '/api/stories',
   h((req, res) => {
     const { school_qid, user_id } = req.query;
-    const limit = Math.min(Number(req.query.limit) || 50, 100);
+    const limit = Math.max(1, Math.min(Number(req.query.limit) || 50, 100));
     let sql = `SELECT st.*, u.nickname, s.name_zh, s.name_en, s.country FROM stories st
       JOIN users u ON u.id = st.user_id JOIN schools s ON s.qid = st.school_qid WHERE 1=1`;
     const params = [];
@@ -216,6 +304,7 @@ app.get(
 );
 app.post(
   '/api/stories',
+  writeLimiter,
   requireAuth,
   h((req, res) => {
     const { school_qid, title, content, year_tag = '' } = req.body || {};
@@ -227,12 +316,13 @@ app.post(
     if (c.length < 1 || c.length > 5000) throw httpError(400, '正文需为 1-5000 字');
     const info = db
       .prepare('INSERT INTO stories (user_id, school_qid, title, content, year_tag) VALUES (?, ?, ?, ?, ?)')
-      .run(req.user.id, school_qid, t, c, String(year_tag).slice(0, 20));
+      .run(req.user.id, school_qid, t, c, clip(year_tag, 20));
     res.json({ id: Number(info.lastInsertRowid) });
   })
 );
 app.delete(
   '/api/stories/:id',
+  writeLimiter,
   requireAuth,
   h((req, res) => {
     const st = db.prepare('SELECT * FROM stories WHERE id = ?').get(req.params.id);
@@ -259,6 +349,7 @@ app.get(
 );
 app.post(
   '/api/wall',
+  writeLimiter,
   requireAuth,
   h((req, res) => {
     const { school_qid, content } = req.body || {};
@@ -274,6 +365,7 @@ app.post(
 );
 app.delete(
   '/api/wall/:id',
+  writeLimiter,
   requireAuth,
   h((req, res) => {
     const m = db.prepare('SELECT * FROM wall_messages WHERE id = ?').get(req.params.id);
@@ -334,6 +426,7 @@ app.get(
 );
 app.post(
   '/api/capsules',
+  writeLimiter,
   requireAuth,
   h((req, res) => {
     const { school_qid, title, content, open_at } = req.body || {};
@@ -358,6 +451,7 @@ app.post(
 );
 app.delete(
   '/api/capsules/:id',
+  writeLimiter,
   requireAuth,
   h((req, res) => {
     const c = db.prepare('SELECT * FROM time_capsules WHERE id = ?').get(req.params.id);
@@ -371,6 +465,7 @@ app.delete(
 app.get(
   '/api/leaderboard',
   h((req, res) => {
+    res.set('Cache-Control', 'public, max-age=60');
     const rows = db
       .prepare(
         `SELECT q.qid, q.name_zh, q.name_en, q.name_native, q.country, q.type, q.lit_count,
@@ -386,6 +481,7 @@ app.get(
 app.get(
   '/api/stats',
   h((req, res) => {
+    res.set('Cache-Control', 'public, max-age=60');
     res.json({
       schools_total: db.prepare('SELECT COUNT(*) c FROM schools').get().c,
       schools_lit: db.prepare('SELECT COUNT(*) c FROM schools WHERE lit_count > 0').get().c,
@@ -403,6 +499,7 @@ app.get(
 app.get(
   '/api/globe/lit',
   h((req, res) => {
+    res.set('Cache-Control', 'public, max-age=60');
     const rows = db
       .prepare('SELECT qid, name_zh, name_en, country, type, lat, lng, lit_count FROM schools WHERE lit_count > 0')
       .all();
@@ -419,7 +516,8 @@ app.get(
         `SELECT e.user_id, u.nickname, e.school_qid, e.class_year, e.start_year, e.end_year,
                 s.lat, s.lng, s.name_zh, s.name_en
          FROM enrollments e JOIN users u ON u.id = e.user_id JOIN schools s ON s.qid = e.school_qid
-         ORDER BY e.user_id, COALESCE(e.start_year, e.class_year, 9999), e.id`
+         ORDER BY e.user_id, COALESCE(e.start_year, e.class_year, 9999), e.id
+         LIMIT 20000`
       )
       .all();
     const byUser = new Map();
@@ -430,14 +528,15 @@ app.get(
     const trajs = [...byUser.entries()]
       .filter(([, v]) => v.segs.length >= 2)
       .map(([userId, v]) => ({ userId, ...v }));
-    // 校友边：同校同届（含相邻一届）
+    // 校友边：同校同届（含相邻一届），至少 2 人成边
     const classEdges = db
       .prepare(
         `SELECT a.school_qid, a.class_year, COUNT(*) AS cnt FROM enrollments a
          WHERE a.class_year IS NOT NULL AND a.role = 'student'
-         GROUP BY a.school_qid, a.class_year HAVING cnt >= 1`
+         GROUP BY a.school_qid, a.class_year HAVING cnt >= 2`
       )
       .all();
+    res.set('Cache-Control', 'public, max-age=60');
     res.json({ trajectories: trajs, classEdges });
   })
 );
@@ -460,15 +559,45 @@ app.get(
 // ---------- 生产环境静态托管前端 ----------
 const distDir = path.join(__dirname, '..', '..', 'client', 'dist');
 if (fs.existsSync(distDir)) {
-  app.use(express.static(distDir));
+  const assetsDir = path.join(distDir, 'assets') + path.sep;
+  app.use(
+    express.static(distDir, {
+      maxAge: '1h', // 其他静态资源缓存 1 小时
+      setHeaders(res, filePath) {
+        // /assets 下带内容哈希的构建产物可长缓存
+        if (filePath.startsWith(assetsDir)) {
+          res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+        }
+      },
+    })
+  );
   app.get(/^(?!\/api\/).*/, (req, res) => res.sendFile(path.join(distDir, 'index.html')));
 }
 
+// 全局错误处理器：5xx 对外脱敏，细节只进日志
 app.use((err, _req, res, _next) => {
   const status = err.status || 500;
-  if (status >= 500) console.error(err);
-  res.status(status).json({ error: err.message || '服务器错误' });
+  if (status >= 500) {
+    console.error(err);
+    return res.status(500).json({ error: '服务器内部错误，请稍后再试' });
+  }
+  res.status(status).json({ error: err.message || '请求失败' });
 });
 
 const PORT = Number(process.env.PORT) || 3001;
-app.listen(PORT, () => console.log(`世界校园 API → http://localhost:${PORT}`));
+const server = app.listen(PORT, () => console.log(`世界校园 API → http://localhost:${PORT}`));
+
+// SIGTERM 优雅关闭：停接新连接 → 关库 → 退出
+process.on('SIGTERM', () => {
+  console.log('收到 SIGTERM，正在优雅关闭…');
+  server.close(() => {
+    try {
+      db.close();
+    } catch (e) {
+      console.error('关闭数据库失败:', e.message);
+    }
+    process.exit(0);
+  });
+  // 兜底：残留连接最多等待 10 秒
+  setTimeout(() => process.exit(0), 10000).unref();
+});

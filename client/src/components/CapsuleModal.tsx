@@ -11,7 +11,7 @@ interface Props {
 }
 
 export default function CapsuleModal({ prefillQid, myEnrollments, onClose, onDone }: Props) {
-  const { t, lang } = useI18n();
+  const { t } = useI18n();
   const options = myEnrollments.length
     ? myEnrollments.map((e) => ({ qid: e.school_qid, label: schoolName(e) || e.name_en || e.school_qid }))
     : [];
@@ -19,11 +19,14 @@ export default function CapsuleModal({ prefillQid, myEnrollments, onClose, onDon
   const [title, setTitle] = useState('');
   const [content, setContent] = useState('');
   const defaultOpen = new Date(Date.now() + 365 * 5 * 86400000).toISOString().slice(0, 10);
+  const minOpenAt = new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10);
+  const maxOpenAt = new Date(Date.now() + 365 * 50 * 86400000).toISOString().slice(0, 10);
   const [openAt, setOpenAt] = useState(defaultOpen);
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
 
   const submit = async () => {
+    if (!openAt) return setErr(t('capsule.pickDate'));
     setErr('');
     setBusy(true);
     try {
@@ -42,16 +45,25 @@ export default function CapsuleModal({ prefillQid, myEnrollments, onClose, onDon
         <div className="modal-head">
           <h2>⏳ {t('capsule.title')}</h2>
         </div>
-        <div className="modal-body">
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            submit();
+          }}
+        >
+          <div className="modal-body">
           <div className="form-hint" style={{ marginBottom: 12 }}>{t('capsule.intro')}</div>
           <div className="form-row">
             <label>{t('story.school')}</label>
-            <select className="form-select" value={qid} onChange={(e) => setQid(e.target.value)}>
-              {options.map((o) => (
-                <option key={o.qid} value={o.qid}>{o.label}</option>
-              ))}
-              {options.length === 0 && <option value="">{t('story.pickFirst')}</option>}
-            </select>
+            {options.length === 0 ? (
+              <div className="form-hint">{t('capsule.needSchool')}</div>
+            ) : (
+              <select className="form-select" value={qid} onChange={(e) => setQid(e.target.value)}>
+                {options.map((o) => (
+                  <option key={o.qid} value={o.qid}>{o.label}</option>
+                ))}
+              </select>
+            )}
           </div>
           <div className="form-inline">
             <div className="form-row" style={{ flex: 2 }}>
@@ -60,7 +72,7 @@ export default function CapsuleModal({ prefillQid, myEnrollments, onClose, onDon
             </div>
             <div className="form-row">
               <label>{t('capsule.openAt')}</label>
-              <input className="form-input" type="date" value={openAt} onChange={(e) => setOpenAt(e.target.value)} />
+              <input className="form-input" type="date" min={minOpenAt} max={maxOpenAt} value={openAt} onChange={(e) => setOpenAt(e.target.value)} />
             </div>
           </div>
           <div className="form-hint">{t('capsule.openAtHint')}</div>
@@ -71,21 +83,22 @@ export default function CapsuleModal({ prefillQid, myEnrollments, onClose, onDon
               value={content}
               maxLength={3000}
               onChange={(e) => setContent(e.target.value)}
-              placeholder={lang === 'zh' ? '致十年后的你，或致未来偶然路过这里的学弟学妹…' : 'To you in ten years, or to a junior wandering by…'}
+              placeholder={t('capsule.contentPh')}
             />
           </div>
           <div className="form-error">{err}</div>
-        </div>
-        <div className="modal-actions">
-          <button className="btn btn-ghost" onClick={onClose}>{t('common.cancel')}</button>
-          <button
-            className="btn btn-primary"
-            disabled={busy || !qid || !title.trim() || !content.trim()}
-            onClick={submit}
-          >
-            {busy ? t('common.submit') : t('capsule.bury')}
-          </button>
-        </div>
+          </div>
+          <div className="modal-actions">
+            <button type="button" className="btn btn-ghost" onClick={onClose}>{t('common.cancel')}</button>
+            <button
+              type="submit"
+              className="btn btn-primary"
+              disabled={busy || !qid || !title.trim() || !content.trim()}
+            >
+              {busy ? t('common.submit') : t('capsule.bury')}
+            </button>
+          </div>
+        </form>
       </div>
     </div>
   );

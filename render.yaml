@@ -1,0 +1,7 @@
+services:
+  - type: web
+    name: alma-globe
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/health
+    autoDeploy: true # push 到 main 自动重新部署

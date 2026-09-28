@@ -1,0 +1,16 @@
+# 大数据文件绝不进构建上下文（数据库经 GitHub Release 下载，见 Dockerfile）
+data/
+server/data/
+scripts/
+.zcode/
+.claude/
+.git/
+node_modules/
+client/node_modules/
+server/node_modules/
+client/dist/
+client/tsconfig.tsbuildinfo
+*.log
+.DS_Store
+README.md
+DEPLOY.md

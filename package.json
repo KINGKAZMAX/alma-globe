@@ -3,6 +3,9 @@
   "version": "1.0.0",
   "private": true,
   "description": "世界校园 —— 在 3D 地球上记录全世界的校园生活",
+  "engines": {
+    "node": ">=22"
+  },
   "scripts": {
     "fetch:schools": "node scripts/fetch-schools-qlever.mjs",
     "import:schools": "node scripts/import-schools.mjs",

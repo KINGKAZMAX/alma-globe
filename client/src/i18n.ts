@@ -3,7 +3,8 @@ import { createContext, useContext } from 'react';
 export type Lang = 'zh' | 'en';
 
 // 全部界面文案（zh/en）。key 用点号分层，vars 用 {name} 插值。
-const DICT: Record<string, [string, string]> = {
+// as const + satisfies：保留字面量 key 供 I18nKey 推导，同时约束每项必须是 [zh, en] 二元组
+const DICT = {
   // 顶栏
   'brand.sub': ['母校星球 · 点亮你的青春', 'Alma Globe · light up your youth'],
   'brand.searchPlaceholder': ['搜索全世界的学校…', 'Search schools worldwide…'],
@@ -24,13 +25,20 @@ const DICT: Record<string, [string, string]> = {
   'globe.legendArc': ['弧线：求学轨迹', 'Arcs: study journeys'],
   'globe.legendHint': ['点击地球上的学校查看详情 · 拖动旋转', 'Click a school on the globe · drag to rotate'],
   'globe.loadTypeFail': ['加载{type}数据失败', 'Failed to load {type} data'],
+  'globe.arcLabel': ['{nickname}：{from} → {to}', '{nickname}: {from} → {to}'],
 
   // 通用
   'common.cancel': ['取消', 'Cancel'],
   'common.delete': ['删除', 'Delete'],
   'common.submit': ['提交中…', 'Submitting…'],
   'common.loading': ['加载中…', 'Loading…'],
-  'common.empty': ['暂无内容', 'Nothing here yet'],
+  'common.requestFail': ['请求失败（{status}）', 'Request failed ({status})'],
+  'common.netFail': ['无法连接服务器，请检查网络后重试', 'Cannot reach the server — check your network'],
+  'common.offline': ['连接中断，正在重连…', 'Reconnecting…'],
+  'common.loadFail': ['加载失败，点击重试', 'Load failed — tap to retry'],
+  'common.deleteConfirm': ['确认删除？', 'Delete?'],
+  'common.deleted': ['已删除', 'Deleted'],
+  'common.retry': ['重试', 'Retry'],
   'common.close': ['×', '×'],
 
   // 认证
@@ -47,7 +55,8 @@ const DICT: Record<string, [string, string]> = {
   'auth.registerLink': ['注册一个', 'Register'],
   'auth.welcome': ['欢迎，{name}！去点亮你的学校吧', 'Welcome, {name}! Go light up your school'],
   'auth.loggedOut': ['已退出登录', 'Signed out'],
-  'auth.loginFirst': ['请先登录', 'Please sign in first'],
+  'auth.passwordHint': ['密码至少 8 位，仅用于本站', 'Password: at least 8 characters'],
+  'auth.continueHint': ['登录后将继续当前操作', 'Sign in to continue'],
 
   // 登记
   'enroll.title': ['登记我的学校', 'Register my school'],
@@ -66,6 +75,9 @@ const DICT: Record<string, [string, string]> = {
     '登记后，这所学校将在地球上被你点亮；有 2 所以上学校时，会自动生成你的求学轨迹弧线。',
     'Once registered, the school lights up on the globe. Two or more schools automatically draw your journey arcs.',
   ],
+  'enroll.lightUpBtn': ['✨ 点亮这所学校', '✨ Light it up'],
+  'enroll.yearRange': ['年份需在 1800–2100 之间', 'Year must be 1800–2100'],
+  'enroll.yearOrder': ['入学年份不能晚于离开年份', 'Start year cannot be after end year'],
   'enroll.student': ['学生', 'Student'],
   'enroll.teacher': ['教师', 'Teacher'],
   'enroll.staff': ['职工', 'Staff'],
@@ -84,6 +96,7 @@ const DICT: Record<string, [string, string]> = {
   ],
   'story.publish': ['发布故事', 'Publish'],
   'story.published': ['故事已发布 ✨', 'Story published ✨'],
+  'story.needSchool': ['故事要挂在一所学校上，先去点亮你的学校吧。', 'Stories live on a school — light up yours first.'],
 
   // 学校面板
   'panel.alumni': ['校友', 'Alumni'],
@@ -117,11 +130,13 @@ const DICT: Record<string, [string, string]> = {
   'capsule.openAtHint': ['至少 30 天后，最远 50 年', 'At least 30 days from now, up to 50 years'],
   'capsule.bury': ['埋下胶囊', 'Bury it'],
   'capsule.mine': ['我的时间胶囊', 'My time capsules'],
+  'capsule.contentPh': ['致十年后的你，或致未来偶然路过这里的学弟学妹…', 'To you in ten years, or to a junior wandering by…'],
+  'capsule.pickDate': ['请选择开启日期', 'Pick an open date'],
+  'capsule.needSchool': ['先点亮一所学校，再为它埋下胶囊。', 'Light up a school first, then bury a capsule.'],
 
   // 热校榜
   'leaderboard.title': ['全球热校榜', 'Global Top Schools'],
   'leaderboard.empty': ['还没有学校被点亮，去点亮第一所！', 'No schools lit yet — light the first one!'],
-  'leaderboard.rank': ['第 {n} 名', 'No. {n}'],
   'leaderboard.litBy': ['{n} 人点亮', '{n} lit'],
 
   // 个人主页
@@ -141,11 +156,14 @@ const DICT: Record<string, [string, string]> = {
   'search.searching': ['搜索中…', 'Searching…'],
   'search.none': ['没有找到「{q}」，换个关键词试试', 'Nothing found for "{q}", try another keyword'],
   'search.lit': ['{n} 人', '{n}'],
-};
+} as const satisfies Record<string, readonly [string, string]>;
 
-export function translate(lang: Lang, key: string, vars?: Record<string, string | number>): string {
+// 所有合法的文案 key：拼写错误在编译期即可发现
+export type I18nKey = keyof typeof DICT;
+
+export function translate(lang: Lang, key: I18nKey, vars?: Record<string, string | number>): string {
   const entry = DICT[key];
-  let s = entry ? (lang === 'zh' ? entry[0] : entry[1]) : key;
+  let s: string = lang === 'zh' ? entry[0] : entry[1];
   if (vars) for (const [k, v] of Object.entries(vars)) s = s.replaceAll(`{${k}}`, String(v));
   return s;
 }
@@ -153,7 +171,7 @@ export function translate(lang: Lang, key: string, vars?: Record<string, string 
 export interface I18n {
   lang: Lang;
   setLang: (l: Lang) => void;
-  t: (key: string, vars?: Record<string, string | number>) => string;
+  t: (key: I18nKey, vars?: Record<string, string | number>) => string;
 }
 
 export const I18nContext = createContext<I18n>({
@@ -165,7 +183,12 @@ export const I18nContext = createContext<I18n>({
 export const useI18n = () => useContext(I18nContext);
 
 export function detectLang(): Lang {
-  const saved = localStorage.getItem('wc_lang');
-  if (saved === 'zh' || saved === 'en') return saved;
+  // localStorage 在隐私模式 / 被禁用时访问会抛异常，包一层避免初始化白屏
+  try {
+    const saved = localStorage.getItem('wc_lang');
+    if (saved === 'zh' || saved === 'en') return saved;
+  } catch {
+    // 忽略，回落到浏览器语言
+  }
   return navigator.language?.toLowerCase().startsWith('zh') ? 'zh' : 'en';
 }

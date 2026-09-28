@@ -37,10 +37,11 @@ input, textarea, select { font-family: inherit; }
   position: relative;
   z-index: 20;
   display: flex;
+  flex-wrap: wrap; /* 中窄屏允许优雅换行，防溢出 */
   align-items: center;
-  gap: 20px;
-  padding: 0 24px;
-  height: 56px;
+  gap: 10px 20px;
+  padding: 8px 24px;
+  min-height: 56px; /* 单行时仍为 56px，换行时自然增高 */
   background: var(--bg);
   border-bottom: 1px solid var(--hairline);
 }
@@ -137,6 +138,9 @@ input, textarea, select { font-family: inherit; }
 .btn-ghost:hover { color: var(--text); border-color: transparent; }
 .btn-danger { color: var(--danger); border-color: transparent; background: transparent; font-weight: 300; }
 .btn-danger:hover { border-color: rgba(224, 133, 133, 0.3); }
+/* 删除确认态：暖色文字提示「这是不可逆操作」 */
+.btn-confirm { color: var(--gold); border-color: rgba(230, 195, 122, 0.45); background: transparent; }
+.btn-confirm:hover { border-color: var(--gold); }
 .btn:disabled { opacity: 0.35; cursor: not-allowed; }
 .btn-sm { padding: 4px 10px; font-size: 11.5px; }
 
@@ -164,6 +168,20 @@ input, textarea, select { font-family: inherit; }
   color: #06080c;
   background: var(--gold);
   flex: none;
+}
+
+/* ---------- 离线提示条（顶栏下方细横条，暖色警示） ---------- */
+.offline-bar {
+  position: relative;
+  z-index: 19;
+  padding: 5px 16px;
+  background: rgba(230, 195, 122, 0.05);
+  border-bottom: 1px solid rgba(230, 195, 122, 0.35);
+  color: var(--gold);
+  font-size: 11.5px;
+  font-weight: 300;
+  letter-spacing: 0.04em;
+  text-align: center;
 }
 
 /* ---------- 地球区域 ---------- */
@@ -207,7 +225,9 @@ input, textarea, select { font-family: inherit; }
   bottom: 18px;
   z-index: 10;
   display: flex;
-  gap: 18px;
+  flex-wrap: wrap;
+  gap: 6px 18px;
+  max-width: min(560px, 70vw);
   font-size: 11px;
   font-weight: 300;
   color: var(--text-faint);
@@ -292,7 +312,7 @@ input, textarea, select { font-family: inherit; }
 }
 .story-card:last-child { border-bottom: none; }
 .story-card .head { display: flex; align-items: baseline; gap: 8px; }
-.story-card .title { font-size: 13.5px; font-weight: 400; }
+.story-card .title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13.5px; font-weight: 400; }
 .story-card .year { font-size: 11px; color: var(--gold); white-space: nowrap; font-weight: 300; }
 .story-card .author { margin-top: 4px; font-size: 11px; color: var(--text-faint); font-weight: 300; cursor: pointer; }
 .story-card .author:hover { color: var(--text-dim); }
@@ -308,6 +328,7 @@ input, textarea, select { font-family: inherit; }
 .story-card .actions { margin-top: 8px; display: flex; gap: 8px; }
 .panel-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
   padding: 14px 22px;
   border-top: 1px solid var(--hairline);
@@ -438,8 +459,24 @@ input, textarea, select { font-family: inherit; }
 @media (max-width: 760px) {
   .stat-chips { display: none; }
   .brand .sub { display: none; }
+
+  /* 顶栏双行布局：上行品牌 + 按钮组，下行搜索全宽 */
+  .topbar { padding: 8px 16px; gap: 8px 12px; }
+  .topbar-right { flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
+  .topbar .user-chip { max-width: 40vw; overflow: hidden; }
+  /* 仅「点亮」主按钮保持原大小常驻，次要按钮缩小 */
+  .topbar .btn:not(.btn-primary) { padding: 4px 9px; font-size: 11px; }
+  .topbar .search-wrap { order: 5; flex-basis: 100%; max-width: none; }
+
   .side-panel { width: calc(100vw - 24px); top: 8px; right: 12px; bottom: 8px; }
   .type-filter { max-width: calc(100vw - 40px); bottom: 60px; }
+
+  /* 防 iOS 聚焦时自动放大页面（含类名选择器以确保覆盖基础样式） */
+  input, textarea, select,
+  .search-input, .form-input, .form-select, .form-textarea { font-size: 16px; }
+
+  /* toast 移动端改顶部居中（避开双行顶栏） */
+  .toast { top: 108px; bottom: auto; }
 }
 
 /* CSS 星空背景（globe renderer alpha 透明，星空透出） */

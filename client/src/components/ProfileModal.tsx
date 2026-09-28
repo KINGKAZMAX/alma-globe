@@ -20,24 +20,65 @@ export default function ProfileModal({ userId, onClose, onOpenSchool, onReplay, 
   const [stories, setStories] = useState<Story[]>([]);
   const [capsules, setCapsules] = useState<TimeCapsule[]>([]);
   const [err, setErr] = useState('');
+  const [confirmCapsuleId, setConfirmCapsuleId] = useState<number | null>(null);
+  const [deletingCapsuleId, setDeletingCapsuleId] = useState<number | null>(null);
+
+  const myId = me?.id;
 
   useEffect(() => {
+    let cancelled = false;
     (async () => {
       try {
         const res = await api.user(userId);
+        if (cancelled) return;
         setUser(res.user);
         setEnrollments(res.enrollments);
         setStories(res.stories);
       } catch (e) {
-        setErr((e as Error).message);
+        if (!cancelled) setErr((e as Error).message);
       }
-      if (me && me.id === userId) {
-        api.myCapsules().then((r) => setCapsules(r.capsules)).catch(() => {});
+      if (myId !== undefined && myId === userId) {
+        try {
+          const r = await api.myCapsules();
+          if (!cancelled) setCapsules(r.capsules);
+        } catch {
+          // 胶囊加载失败不阻塞主页其余内容展示
+        }
+      } else if (!cancelled) {
+        setCapsules([]);
       }
     })();
-  }, [userId, me]);
+    return () => {
+      cancelled = true;
+    };
+  }, [userId, myId]);
 
   const canEdit = me && user && me.id === user.id;
+
+  const deleteCapsule = async (id: number) => {
+    // 两段确认：首次点击进入确认态，再次点击才真正删除
+    if (confirmCapsuleId !== id) {
+      setConfirmCapsuleId(id);
+      return;
+    }
+    if (deletingCapsuleId !== null) return; // 防双击重复请求
+    setDeletingCapsuleId(id);
+    try {
+      await api.deleteCapsule(id);
+      setCapsules((prev) => prev.filter((x) => x.id !== id));
+    } catch (e) {
+      const msg = (e as Error).message || '';
+      if (msg.includes('404')) {
+        // 404 视为已删除成功，同样从列表移除
+        setCapsules((prev) => prev.filter((x) => x.id !== id));
+      } else {
+        setErr(t('common.netFail'));
+      }
+    } finally {
+      setDeletingCapsuleId(null);
+      setConfirmCapsuleId(null);
+    }
+  };
 
   return (
     <div className="modal-mask" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
@@ -109,12 +150,10 @@ export default function ProfileModal({ userId, onClose, onOpenSchool, onReplay, 
                   <div className="actions">
                     <button
                       className="btn btn-sm btn-danger"
-                      onClick={async () => {
-                        await api.deleteCapsule(c.id);
-                        setCapsules((prev) => prev.filter((x) => x.id !== c.id));
-                      }}
+                      disabled={deletingCapsuleId !== null}
+                      onClick={() => deleteCapsule(c.id)}
                     >
-                      {t('common.delete')}
+                      {confirmCapsuleId === c.id ? t('common.deleteConfirm') : t('common.delete')}
                     </button>
                   </div>
                 </div>

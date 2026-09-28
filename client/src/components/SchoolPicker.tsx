@@ -15,25 +15,36 @@ export default function SchoolPicker({ placeholder, autoFocus, onSelect }: Props
   const [results, setResults] = useState<School[]>([]);
   const [open, setOpen] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [failed, setFailed] = useState(false);
   const timer = useRef<number>();
+  // 请求序号守卫：只有最新一次请求的响应才允许更新状态，过期响应直接丢弃
+  const seqRef = useRef(0);
   const boxRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     window.clearTimeout(timer.current);
     if (!q.trim()) {
+      seqRef.current++;
       setResults([]);
+      setFailed(false);
+      setLoading(false);
       return;
     }
     setLoading(true);
+    setFailed(false);
     timer.current = window.setTimeout(async () => {
+      const seq = ++seqRef.current;
       try {
         const { results } = await api.searchSchools(q.trim());
+        if (seq !== seqRef.current) return;
         setResults(results);
         setOpen(true);
       } catch {
+        if (seq !== seqRef.current) return;
+        setFailed(true);
         setResults([]);
       } finally {
-        setLoading(false);
+        if (seq === seqRef.current) setLoading(false);
       }
     }, 250);
     return () => window.clearTimeout(timer.current);
@@ -58,9 +69,12 @@ export default function SchoolPicker({ placeholder, autoFocus, onSelect }: Props
         onFocus={() => results.length && setOpen(true)}
       />
       {open && (q.trim().length > 0 || loading) && (
-        <div className="search-dropdown">
+        <div className="search-dropdown" role="listbox">
           {loading && <div className="search-item" style={{ color: 'var(--text-dim)' }}>{t('search.searching')}</div>}
-          {!loading && results.length === 0 && (
+          {!loading && failed && (
+            <div className="search-item" style={{ color: 'var(--danger)' }}>{t('common.netFail')}</div>
+          )}
+          {!loading && !failed && results.length === 0 && (
             <div className="search-item" style={{ color: 'var(--text-dim)' }}>{t('search.none', { q })}</div>
           )}
           {results.map((s) => (

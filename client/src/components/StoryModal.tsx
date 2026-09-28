@@ -47,15 +47,24 @@ export default function StoryModal({ prefillSchool, myEnrollments, onClose, onDo
         <div className="modal-head">
           <h2>{t('story.title')}</h2>
         </div>
-        <div className="modal-body">
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            submit();
+          }}
+        >
+          <div className="modal-body">
           <div className="form-row">
             <label>{t('story.school')}</label>
-            <select className="form-select" value={qid} onChange={(e) => setQid(e.target.value)}>
-              {options.map((o) => (
-                <option key={o.qid} value={o.qid}>{o.label}</option>
-              ))}
-              {options.length === 0 && <option value="">{t('story.pickFirst')}</option>}
-            </select>
+            {options.length === 0 ? (
+              <div className="form-hint">{t('story.needSchool')}</div>
+            ) : (
+              <select className="form-select" value={qid} onChange={(e) => setQid(e.target.value)}>
+                {options.map((o) => (
+                  <option key={o.qid} value={o.qid}>{o.label}</option>
+                ))}
+              </select>
+            )}
           </div>
           <div className="form-inline">
             <div className="form-row" style={{ flex: 2 }}>
@@ -78,13 +87,14 @@ export default function StoryModal({ prefillSchool, myEnrollments, onClose, onDo
             />
           </div>
           <div className="form-error">{err}</div>
-        </div>
-        <div className="modal-actions">
-          <button className="btn btn-ghost" onClick={onClose}>{t('common.cancel')}</button>
-          <button className="btn btn-primary" disabled={busy || !qid || !title.trim() || !content.trim()} onClick={submit}>
-            {busy ? t('common.submit') : t('story.publish')}
-          </button>
-        </div>
+          </div>
+          <div className="modal-actions">
+            <button type="button" className="btn btn-ghost" onClick={onClose}>{t('common.cancel')}</button>
+            <button type="submit" className="btn btn-primary" disabled={busy || !qid || !title.trim() || !content.trim()}>
+              {busy ? t('common.submit') : t('story.publish')}
+            </button>
+          </div>
+        </form>
       </div>
     </div>
   );

@@ -4,6 +4,8 @@ import { useI18n } from '../i18n';
 import { School, countryName, flagEmoji, schoolName, typeLabel } from '../types';
 import SchoolPicker from './SchoolPicker';
 
+const YEAR_RE = /^(1[89]\d{2}|20\d{2}|2100)$/;
+
 interface Props {
   prefillSchool?: School | null;
   onClose: () => void;
@@ -21,6 +23,15 @@ export default function EnrollModal({ prefillSchool, onClose, onDone }: Props) {
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
 
+  const yearInvalid =
+    (classYear !== '' && !YEAR_RE.test(classYear)) ||
+    (startYear !== '' && !YEAR_RE.test(startYear)) ||
+    (endYear !== '' && !YEAR_RE.test(endYear));
+  const yearOrderWrong =
+    startYear !== '' && endYear !== '' && Number(startYear) > Number(endYear);
+
+  const clampYear = (v: string) => Math.min(2100, Math.max(1900, Number(v)));
+
   const submit = async () => {
     if (!school) return setErr(t('enroll.pickSchool'));
     setErr('');
@@ -28,10 +39,10 @@ export default function EnrollModal({ prefillSchool, onClose, onDone }: Props) {
     try {
       await api.addEnrollment({
         school_qid: school.qid,
-        class_year: classYear || null,
+        class_year: classYear ? clampYear(classYear) : null,
         role,
-        start_year: startYear || null,
-        end_year: endYear || null,
+        start_year: startYear ? clampYear(startYear) : null,
+        end_year: endYear ? clampYear(endYear) : null,
         note,
       });
       onDone();
@@ -94,13 +105,13 @@ export default function EnrollModal({ prefillSchool, onClose, onDone }: Props) {
             <label>{t('enroll.note')}</label>
             <input className="form-input" value={note} maxLength={200} onChange={(e) => setNote(e.target.value)} placeholder={t('enroll.notePh')} />
           </div>
-          <div className="form-error">{err}</div>
+          <div className="form-error">{yearInvalid ? t('enroll.yearRange') : yearOrderWrong ? t('enroll.yearOrder') : err}</div>
           <div className="form-hint">{t('enroll.hint')}</div>
         </div>
         <div className="modal-actions">
           <button className="btn btn-ghost" onClick={onClose}>{t('common.cancel')}</button>
-          <button className="btn btn-primary" disabled={busy} onClick={submit}>
-            {busy ? t('common.submit') : `✨ ${lang === 'zh' ? '点亮这所学校' : 'Light it up'}`}
+          <button className="btn btn-primary" disabled={busy || yearInvalid} onClick={submit}>
+            {busy ? t('common.submit') : t('enroll.lightUpBtn')}
           </button>
         </div>
       </div>

@@ -21,6 +21,7 @@ CREATE INDEX IF NOT EXISTS idx_schools_name_zh ON schools(name_zh);
 CREATE INDEX IF NOT EXISTS idx_schools_name_en ON schools(name_en);
 CREATE INDEX IF NOT EXISTS idx_schools_country ON schools(country);
 CREATE INDEX IF NOT EXISTS idx_schools_latlng ON schools(lat, lng);
+CREATE INDEX IF NOT EXISTS idx_schools_lit ON schools(lit_count DESC);
 
 CREATE TABLE IF NOT EXISTS users (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -33,7 +34,8 @@ CREATE TABLE IF NOT EXISTS users (
 CREATE TABLE IF NOT EXISTS tokens (
   token TEXT PRIMARY KEY,
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  expires_at INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS enrollments (
@@ -62,6 +64,7 @@ CREATE TABLE IF NOT EXISTS stories (
 );
 CREATE INDEX IF NOT EXISTS idx_stories_school ON stories(school_qid);
 CREATE INDEX IF NOT EXISTS idx_stories_user ON stories(user_id);
+CREATE INDEX IF NOT EXISTS idx_stories_school_id ON stories(school_qid, id DESC);
 
 CREATE TABLE IF NOT EXISTS wall_messages (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -71,6 +74,7 @@ CREATE TABLE IF NOT EXISTS wall_messages (
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS idx_wall_school ON wall_messages(school_qid);
+CREATE INDEX IF NOT EXISTS idx_wall_school_id ON wall_messages(school_qid, id DESC);
 
 CREATE TABLE IF NOT EXISTS time_capsules (
   id INTEGER PRIMARY KEY AUTOINCREMENT,

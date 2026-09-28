@@ -154,12 +154,6 @@ export interface GlobePoint {
   cnt?: number; // 总览网格点：该格学校数
 }
 
-export const ROLE_ZH: Record<string, string> = {
-  student: '学生',
-  teacher: '教师',
-  staff: '职工',
-};
-
 export interface WallMessage {
   id: number;
   school_qid: string;
@@ -184,7 +178,12 @@ export interface TimeCapsule {
   days_left: number;
 }
 
-export function schoolName(s: { name_zh?: string; name_en?: string; name_native?: string }): string {
+// 按语言取学校显示名：zh 优先中文名，en 优先英文名，缺失时回退 native 再回退另一语言
+export function schoolName(
+  s: { name_zh?: string; name_en?: string; name_native?: string },
+  lang: 'zh' | 'en' = 'zh'
+): string {
+  if (lang === 'en') return s.name_en || s.name_native || s.name_zh || '';
   return s.name_zh || s.name_native || s.name_en || '';
 }
 

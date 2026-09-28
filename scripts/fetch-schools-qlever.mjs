@@ -47,6 +47,26 @@ const RANGES = [
 ];
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
+
+// ---------- 简单文件锁：防止并发实例双写 schools.jsonl / progress ----------
+const LOCK_FILE = path.join(DATA_DIR, 'fetch.lock');
+let lockFd;
+try {
+  lockFd = fs.openSync(LOCK_FILE, 'wx');
+} catch {
+  console.error(`已有拉取进程在运行（${LOCK_FILE} 被占用），本次退出。`);
+  process.exit(1);
+}
+fs.writeSync(lockFd, String(process.pid));
+const releaseLock = () => {
+  try { fs.closeSync(lockFd); } catch {}
+  try { fs.unlinkSync(LOCK_FILE); } catch {}
+};
+process.on('exit', releaseLock);
+for (const sig of ['SIGINT', 'SIGTERM']) {
+  process.on(sig, () => { releaseLock(); process.exit(sig === 'SIGINT' ? 130 : 143); });
+}
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function sparql(query, { timeoutMs = 300_000 } = {}) {
@@ -139,6 +159,15 @@ async function main() {
   const progress = fs.existsSync(PROGRESS_FILE)
     ? JSON.parse(fs.readFileSync(PROGRESS_FILE, 'utf8'))
     : { done: [], failed: {} };
+  progress.done ??= [];
+  progress.failed ??= {};
+  // 上次失败的分片移出 done，本次自动重试
+  const failedKeys = Object.keys(progress.failed);
+  if (failedKeys.length) {
+    const failedSet = new Set(failedKeys);
+    progress.done = progress.done.filter((k) => !failedSet.has(k));
+    console.log(`重试上次失败分片: ${failedKeys.join(', ')}`);
+  }
   const doneSet = new Set(progress.done);
   let total = 0;
   for (const [rootQid, bucket] of ROOTS) {
@@ -151,11 +180,12 @@ async function main() {
         if (rows.length) fs.appendFileSync(OUT_SCHOOLS, rows.map((r) => JSON.stringify(r)).join('\n') + '\n');
         total += rows.length;
         console.log(`${rows.length} 所 (本次累计 ${total})`);
+        progress.done.push(key); // 成功才进 done
+        delete progress.failed[key];
       } catch (e) {
-        progress.failed[key] = String(e.message).slice(0, 120);
+        progress.failed[key] = String(e.message).slice(0, 120); // 失败不进 done，下次重试
         console.log(`FAILED: ${e.message.slice(0, 120)}`);
       }
-      progress.done.push(key);
       fs.writeFileSync(PROGRESS_FILE, JSON.stringify(progress));
       await sleep(400);
     }

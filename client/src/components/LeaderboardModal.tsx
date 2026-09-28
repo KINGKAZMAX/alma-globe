@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { api } from '../api';
 import { useI18n } from '../i18n';
 import { School, countryName, flagEmoji, schoolName, typeLabel } from '../types';
@@ -11,10 +11,27 @@ interface Props {
 export default function LeaderboardModal({ onClose, onOpenSchool }: Props) {
   const { t, lang } = useI18n();
   const [schools, setSchools] = useState<School[] | null>(null);
+  const [failed, setFailed] = useState(false);
 
-  useEffect(() => {
-    api.leaderboard().then((r) => setSchools(r.schools)).catch(() => setSchools([]));
+  const load = useCallback(() => {
+    let cancelled = false;
+    setFailed(false);
+    api.leaderboard()
+      .then((r) => {
+        if (!cancelled) setSchools(r.schools);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setSchools(null);
+          setFailed(true);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
   }, []);
+
+  useEffect(() => load(), [load]);
 
   return (
     <div className="modal-mask" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
@@ -23,9 +40,18 @@ export default function LeaderboardModal({ onClose, onOpenSchool }: Props) {
           <h2>🏆 {t('leaderboard.title')}</h2>
         </div>
         <div className="modal-body">
-          {schools === null && <div style={{ color: 'var(--text-dim)', fontSize: 13 }}>{t('common.loading')}</div>}
-          {schools?.length === 0 && <div style={{ color: 'var(--text-dim)', fontSize: 13 }}>{t('leaderboard.empty')}</div>}
-          {schools?.map((s, i) => (
+          {failed ? (
+            <div style={{ color: 'var(--text-dim)', fontSize: 13 }}>
+              {t('common.loadFail')}
+              <button className="btn btn-sm" style={{ marginLeft: 10 }} onClick={load}>
+                {t('common.retry')}
+              </button>
+            </div>
+          ) : (
+            <>
+              {schools === null && <div style={{ color: 'var(--text-dim)', fontSize: 13 }}>{t('common.loading')}</div>}
+              {schools?.length === 0 && <div style={{ color: 'var(--text-dim)', fontSize: 13 }}>{t('leaderboard.empty')}</div>}
+              {schools?.map((s, i) => (
             <button
               key={s.qid}
               className="member-row"
@@ -49,6 +75,8 @@ export default function LeaderboardModal({ onClose, onOpenSchool }: Props) {
               </span>
             </button>
           ))}
+            </>
+          )}
         </div>
       </div>
     </div>

@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 /**
  * seed.mjs — 生成虚构演示用户：求学经历（部分多校 → 轨迹弧线）+ 校园故事
- * 可重复运行（已存在的昵称会跳过）。密码统一为 campus2026。
- * 学校通过候选名列表匹配（精确 zh/en → LIKE），匹配失败会告警跳过。
+ * 可重复运行（已存在的昵称会跳过；留言墙按 user+school+content 判重）。
+ * 密码取环境变量 SEED_PASSWORD，未设置时默认 campus2026（仅限本地演示）。
+ * 学校通过候选名列表匹配（精确 zh/en → LIKE 取最短命中），匹配失败会告警跳过。
  */
 import { createRequire } from 'node:module';
 
@@ -10,7 +11,11 @@ const require = createRequire(new URL('../server/package.json', import.meta.url)
 const bcrypt = require('bcryptjs');
 const { db } = await import('../server/src/db.js');
 
-const PW = bcrypt.hashSync('campus2026', 10);
+const SEED_PASSWORD = process.env.SEED_PASSWORD || 'campus2026';
+if (!process.env.SEED_PASSWORD) {
+  console.warn('[提示] 未设置 SEED_PASSWORD，使用默认演示密码；生产环境请务必先设置 SEED_PASSWORD 环境变量。');
+}
+const PW = bcrypt.hashSync(SEED_PASSWORD, 10);
 
 function resolveSchool(candidates) {
   for (const name of candidates) {
@@ -20,8 +25,13 @@ function resolveSchool(candidates) {
     if (exact) return exact.qid;
   }
   for (const name of candidates) {
+    // LIKE 命中取「中文名+英文名总长最短」的一条，避免被超长校名/泛称抢走
     const like = db
-      .prepare('SELECT qid FROM schools WHERE name_zh LIKE ? OR name_en LIKE ? LIMIT 1')
+      .prepare(
+        `SELECT qid FROM schools WHERE name_zh LIKE ? OR name_en LIKE ?
+         ORDER BY length(coalesce(name_zh, '')) + length(coalesce(name_en, '')) ASC
+         LIMIT 1`
+      )
       .get(`%${name}%`, `%${name}%`);
     if (like) return like.qid;
   }
@@ -239,6 +249,20 @@ const insEnroll = db.prepare('INSERT OR IGNORE INTO enrollments (user_id, school
 const insStory = db.prepare('INSERT INTO stories (user_id, school_qid, title, content, year_tag) VALUES (?, ?, ?, ?, ?)');
 const bump = db.prepare('UPDATE schools SET lit_count = lit_count + 1 WHERE qid = ?');
 
+// 单个用户的写入包成事务：任一步失败整体回滚，不留半截用户/脏 lit_count
+const seedUserTx = db.transaction((u, okSchools) => {
+  const { lastInsertRowid } = insUser.run(u.nick, PW, u.bio || '');
+  const uid = Number(lastInsertRowid);
+  for (const s of okSchools) {
+    insEnroll.run(uid, s.qid, s.year ?? null, 'student', s.start ?? null, s.end ?? null);
+    bump.run(s.qid);
+  }
+  for (const st of u.stories || []) {
+    const school = okSchools[st.si] ?? okSchools[0];
+    if (school) insStory.run(uid, school.qid, st.title, st.content, st.year || '');
+  }
+});
+
 for (const u of USERS) {
   if (findUser.get(u.nick)) { skipped++; continue; }
   const resolved = u.schools.map((s) => ({ ...s, qid: resolveSchool(s.names) }));
@@ -246,45 +270,39 @@ for (const u of USERS) {
   if (missing.length) missed.push(`${u.nick}: ${missing.map((m) => m.names[0]).join('/')}`);
   const okSchools = resolved.filter((s) => s.qid);
   if (!okSchools.length) continue;
-  const { lastInsertRowid } = insUser.run(u.nick, PW, u.bio || '');
-  const uid = Number(lastInsertRowid);
-  okSchools.forEach((s) => {
-    insEnroll.run(uid, s.qid, s.year ?? null, 'student', s.start ?? null, s.end ?? null);
-    bump.run(s.qid);
-  });
-  (u.stories || []).forEach((st) => {
-    const school = okSchools[st.si] ?? okSchools[0];
-    if (school) insStory.run(uid, school.qid, st.title, st.content, st.year || '');
-  });
+  seedUserTx(u, okSchools);
   created++;
 }
 
 console.log(`种子用户: 新建 ${created}，跳过 ${skipped}`);
+console.log(`演示密码: ${process.env.SEED_PASSWORD ? 'SEED_PASSWORD 环境变量指定' : '默认 campus2026（生产环境请设置 SEED_PASSWORD）'}`);
 if (missed.length) console.log('未匹配到的学校（跳过其经历）:\n  ' + missed.join('\n  '));
 
-// ---------- 留言墙 + 时间胶囊（幂等：已有数据则跳过） ----------
-const wallCount = db.prepare('SELECT COUNT(*) c FROM wall_messages').get().c;
-if (wallCount === 0) {
-  const findUser = (nick) => db.prepare('SELECT id FROM users WHERE nickname = ?').get(nick)?.id;
-  const findSchoolQid = (candidates) => resolveSchool(candidates);
-  const WALL = [
-    ['陈晓禾', ['清华大学', 'Tsinghua University'], '紫荆食堂三楼的糖醋里脊，毕业多年还是会想。'],
-    ['王思远', ['北京大学', 'Peking University'], '农园二楼的麻辣香锅yyds，学五的小炒也想念。'],
-    ['Emma Carter', ['Harvard University'], 'Widener Library at midnight — if you know, you know.'],
-    ['田中悠介', ['東京大学', 'University of Tokyo'], '駒場の銀杏並木、秋は最高でした。また行きます。'],
-    ['林晚风', ['浙江大学', 'Zhejiang University'], '求是鹰永远盘旋在启真湖上。'],
-    ['Soo-jin Park', ['Seoul National University'], '관악산 등산 같이 갈 사람? 매주 토요일 새벽 6시, 301동 앞에서.'],
-    ['Lucas Meyer', ['Technical University of Munich', 'Technische Universität München'], 'Garching 的冬天，U6 末班车，和一台没调通的机器人。'],
-  ];
-  const insWall = db.prepare('INSERT INTO wall_messages (school_qid, user_id, content) VALUES (?, ?, ?)');
-  let walls = 0;
-  for (const [nick, names, content] of WALL) {
-    const uid = findUser(nick);
-    const qid = findSchoolQid(names);
-    if (uid && qid) { insWall.run(qid, uid, content); walls++; }
-  }
-  console.log(`留言墙: ${walls} 条`);
+// ---------- 留言墙（幂等：按 user_id + school_qid + content 判重后再插入） ----------
+const findUserId = (nick) => db.prepare('SELECT id FROM users WHERE nickname = ?').get(nick)?.id;
+const findSchoolQid = (candidates) => resolveSchool(candidates);
+const WALL = [
+  ['陈晓禾', ['清华大学', 'Tsinghua University'], '紫荆食堂三楼的糖醋里脊，毕业多年还是会想。'],
+  ['王思远', ['北京大学', 'Peking University'], '农园二楼的麻辣香锅yyds，学五的小炒也想念。'],
+  ['Emma Carter', ['Harvard University'], 'Widener Library at midnight — if you know, you know.'],
+  ['田中悠介', ['東京大学', 'University of Tokyo'], '駒場の銀杏並木、秋は最高でした。また行きます。'],
+  ['林晚风', ['浙江大学', 'Zhejiang University'], '求是鹰永远盘旋在启真湖上。'],
+  ['Soo-jin Park', ['Seoul National University'], '관악산 등산 같이 갈 사람? 매주 토요일 새벽 6시, 301동 앞에서.'],
+  ['Lucas Meyer', ['Technical University of Munich', 'Technische Universität München'], 'Garching 的冬天，U6 末班车，和一台没调通的机器人。'],
+];
+const insWall = db.prepare('INSERT INTO wall_messages (school_qid, user_id, content) VALUES (?, ?, ?)');
+const wallExists = db.prepare('SELECT 1 FROM wall_messages WHERE user_id = ? AND school_qid = ? AND content = ?');
+let walls = 0;
+for (const [nick, names, content] of WALL) {
+  const uid = findUserId(nick);
+  const qid = findSchoolQid(names);
+  if (uid && qid && !wallExists.get(uid, qid, content)) { insWall.run(qid, uid, content); walls++; }
+}
+console.log(`留言墙: 新增 ${walls} 条`);
 
+// ---------- 时间胶囊（首次整体写入，已有数据则跳过） ----------
+const capsuleCount = db.prepare('SELECT COUNT(*) c FROM time_capsules').get().c;
+if (capsuleCount === 0) {
   const CAPSULES = [
     ['陈晓禾', ['清华大学', 'Tsinghua University'], '写给 2031 年的清华学弟学妹', '你们好呀，2026 年的秋天，北京刚下过第一场雨。希望你们那年的紫荆花开得也很好，希望你们也曾在某个晚自习后抬头看过星星。——2016 届学姐', '2031-09-01'],
     ['Emma Carter', ['Harvard University'], 'To the Class of 2030', 'Whatever you are freaking out about right now — it will be fine. Go touch grass along the Charles. — a 2019 grad', '2030-06-01'],
@@ -294,13 +312,13 @@ if (wallCount === 0) {
   const insCap = db.prepare('INSERT INTO time_capsules (user_id, school_qid, title, content, open_at) VALUES (?, ?, ?, ?, ?)');
   let caps = 0;
   for (const [nick, names, title, content, openAt] of CAPSULES) {
-    const uid = findUser(nick);
+    const uid = findUserId(nick);
     const qid = findSchoolQid(names);
     if (uid && qid) { insCap.run(uid, qid, title, content, openAt); caps++; }
   }
   console.log(`时间胶囊: ${caps} 颗`);
 } else {
-  console.log(`留言墙已有 ${wallCount} 条，跳过`);
+  console.log(`时间胶囊已有 ${capsuleCount} 颗，跳过`);
 }
 const stats = db.prepare('SELECT (SELECT COUNT(*) FROM users) u, (SELECT COUNT(*) FROM enrollments) e, (SELECT COUNT(*) FROM stories) s, (SELECT COUNT(*) FROM schools WHERE lit_count>0) lit').get();
 console.log('当前总量:', stats);

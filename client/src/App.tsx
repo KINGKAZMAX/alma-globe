@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { api, clearToken, getToken, SchoolRes } from './api';
-import { I18nContext, Lang, detectLang, translate } from './i18n';
+import { api, authLogout, clearToken, getToken, SchoolRes } from './api';
+import { I18nContext, I18nKey, Lang, detectLang, translate } from './i18n';
 import WorldGlobe, { GlobeHandle } from './globe/WorldGlobe';
 import SchoolPicker from './components/SchoolPicker';
 import AuthModal from './components/AuthModal';
@@ -15,7 +15,6 @@ import {
   GlobePoint,
   School,
   Stats,
-  Story,
   Trajectory,
   TYPE_COLORS,
   TypeBucket,
@@ -29,12 +28,12 @@ const DEFAULT_BUCKETS: TypeBucket[] = ['university', 'college'];
 
 export default function App() {
   const [lang, setLangState] = useState<Lang>(detectLang);
-  const setLang = (l: Lang) => {
+  const setLang = useCallback((l: Lang) => {
     setLangState(l);
     localStorage.setItem('wc_lang', l);
-  };
-  const t = useCallback((key: string, vars?: Record<string, string | number>) => translate(lang, key, vars), [lang]);
-  const i18n = useMemo(() => ({ lang, setLang, t }), [lang, t]);
+  }, []);
+  const t = useCallback((key: I18nKey, vars?: Record<string, string | number>) => translate(lang, key, vars), [lang]);
+  const i18n = useMemo(() => ({ lang, setLang, t }), [lang, setLang, t]);
 
   const [me, setMe] = useState<User | null>(null);
   const [myEnrollments, setMyEnrollments] = useState<Enrollment[]>([]);
@@ -55,12 +54,17 @@ export default function App() {
   const [profileRefresh, setProfileRefresh] = useState(0);
   const [highlightUserId, setHighlightUserId] = useState<number | null>(null);
   const [toast, setToast] = useState<{ msg: string; err?: boolean } | null>(null);
+  const [offline, setOffline] = useState(false);
+  const [pendingModal, setPendingModal] = useState<'enroll' | 'story' | 'capsule' | null>(null);
   const globeRef = useRef<GlobeHandle | null>(null);
   const replayTimers = useRef<number[]>([]);
+  const toastTimer = useRef<number | null>(null);
+  const selectedRef = useRef<SchoolRes | null>(null);
 
   const showToast = useCallback((msg: string, err = false) => {
+    if (toastTimer.current != null) window.clearTimeout(toastTimer.current);
     setToast({ msg, err });
-    window.setTimeout(() => setToast(null), 2600);
+    toastTimer.current = window.setTimeout(() => setToast(null), err ? 5000 : 2600);
   }, []);
 
   const refreshWorld = useCallback(async () => {
@@ -69,8 +73,9 @@ export default function App() {
       setStats(s);
       setLitSchools(lit.schools);
       setTrajectories(net.trajectories);
+      setOffline(false);
     } catch {
-      /* 后端未就绪时静默 */
+      setOffline(true);
     }
   }, []);
 
@@ -78,11 +83,21 @@ export default function App() {
     if (!getToken()) return;
     try {
       const res = await api.me();
-      setMe(res.user);
-      setMyEnrollments(res.enrollments ?? []);
-    } catch {
-      clearToken();
-      setMe(null);
+      if (res.user) {
+        setMe(res.user);
+        setMyEnrollments(res.enrollments ?? []);
+      } else {
+        clearToken();
+        setMe(null);
+        setMyEnrollments([]);
+      }
+    } catch (e) {
+      // 仅 401 判定登录态失效，网络抖动等其它错误不清 token
+      if ((e as { status?: number }).status === 401) {
+        clearToken();
+        setMe(null);
+        setMyEnrollments([]);
+      }
     }
   }, []);
 
@@ -117,33 +132,53 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // 离线时每 10s 自动重试世界数据，成功即恢复
+  useEffect(() => {
+    if (!offline) return;
+    const id = window.setInterval(() => refreshWorld(), 10000);
+    return () => window.clearInterval(id);
+  }, [offline, refreshWorld]);
+
+  // selectedRef 跟踪最新选中学校，防止 await 期间面板已关闭又被旧数据“复活”
+  useEffect(() => {
+    selectedRef.current = selected;
+  }, [selected]);
+
   // 视角变化：alt<0.85 进入明细模式（按视野 bbox 拉该区域学校），alt>1.15 回总览（滞回防抖）
   const detailStateRef = useRef<{ active: boolean; key: string }>({ active: false, key: '' });
+  const bboxAbortRef = useRef<AbortController | null>(null);
   const handlePovChange = useCallback(
     (pov: { lat: number; lng: number; alt: number }) => {
       const st = detailStateRef.current;
-      if (pov.alt < 0.85) {
+      // 已进入明细态时，滞回区间（alt<=1.15）内的视角变化同样按明细刷新，key 变化才发请求
+      if (pov.alt < 0.85 || (st.active && pov.alt <= 1.15)) {
         const span = Math.min(60, Math.max(5, pov.alt * 55));
         const s = Math.max(-90, pov.lat - span / 2);
         const n = Math.min(90, pov.lat + span / 2);
         const w = pov.lng - span / 2;
         const e = pov.lng + span / 2;
-        const types = BUCKET_ORDER.filter((b) => activeBuckets.has(b)).join(',');
-        const key = `${s.toFixed(1)},${w.toFixed(1)},${n.toFixed(1)},${e.toFixed(1)},${types}`;
+        const types = BUCKET_ORDER.filter((b) => activeBuckets.has(b));
+        const key = `${s.toFixed(1)},${w.toFixed(1)},${n.toFixed(1)},${e.toFixed(1)},${types.join(',')}`;
         if (!st.active || key !== st.key) {
           detailStateRef.current = { active: true, key };
-          fetch(`/api/schools/bbox?s=${s}&w=${w}&n=${n}&e=${e}&types=${types}`)
-            .then((r) => r.json())
-            .then((d) =>
+          // 先中断上一笔在途请求再发新请求；旧响应回来时因代际不匹配被丢弃
+          bboxAbortRef.current?.abort();
+          const ctrl = new AbortController();
+          bboxAbortRef.current = ctrl;
+          api
+            .bbox(s, w, n, e, types)
+            .then((d) => {
+              if (ctrl.signal.aborted || bboxAbortRef.current !== ctrl) return;
+              if (detailStateRef.current.key !== key) return;
               setDetailPoints(
                 (d.schools ?? []).map((x: { qid: string; lat: number; lng: number; type: TypeBucket }) => ({
                   q: x.qid, la: x.lat, lo: x.lng, t: x.type,
                 }))
-              )
-            )
+              );
+            })
             .catch(() => {});
         }
-      } else if (st.active && pov.alt > 1.15) {
+      } else if (st.active) {
         detailStateRef.current = { active: false, key: '' };
         setDetailPoints([]);
       }
@@ -152,19 +187,20 @@ export default function App() {
   );
 
   const toggleBucket = async (b: TypeBucket) => {
-    setActiveBuckets((prev) => {
-      const next = new Set(prev);
-      if (next.has(b)) next.delete(b);
-      else next.add(b);
-      return next;
-    });
-    if (!overviewData[b]) await loadBucket(b);
+    const next = new Set(activeBuckets);
+    if (next.has(b)) next.delete(b);
+    else next.add(b);
+    setActiveBuckets(next);
+    if (next.has(b) && !overviewData[b]) await loadBucket(b);
   };
 
   const points = useMemo(() => {
     if (detailPoints.length) return detailPoints;
     const all: GlobePoint[] = [];
-    for (const b of BUCKET_ORDER) if (activeBuckets.has(b) && overviewData[b]) all.push(...overviewData[b]!);
+    for (const b of BUCKET_ORDER) {
+      const arr = activeBuckets.has(b) ? overviewData[b] : undefined;
+      if (arr) for (const p of arr) all.push(p);
+    }
     return all;
   }, [activeBuckets, overviewData, detailPoints]);
 
@@ -176,9 +212,9 @@ export default function App() {
         lo: s.lng,
         t: s.type,
         lit: s.lit_count,
-        name: schoolName(s) || s.name_en,
+        name: schoolName(s, lang) || s.name_en,
       })),
-    [litSchools]
+    [litSchools, lang]
   );
 
   const openSchool = useCallback(
@@ -188,10 +224,10 @@ export default function App() {
         setSelected(res);
         globeRef.current?.flyTo(res.school.lat, res.school.lng, 0.75);
       } catch (e) {
-        showToast((e as Error).message, true);
+        showToast((e as { status?: number }).status === 404 ? t('panel.schoolMissing') : (e as Error).message, true);
       }
     },
-    [showToast]
+    [showToast, t]
   );
 
   const handleSchoolClick = useCallback(
@@ -208,10 +244,15 @@ export default function App() {
     [openSchool]
   );
 
+  const clearReplay = useCallback(() => {
+    replayTimers.current.forEach(clearTimeout);
+    replayTimers.current = [];
+    setHighlightUserId(null);
+  }, []);
+
   const replay = useCallback(
     (enrollments: Enrollment[]) => {
-      replayTimers.current.forEach(clearTimeout);
-      replayTimers.current = [];
+      clearReplay();
       const segs = enrollments.filter((e) => e.lat != null && e.lng != null);
       if (!segs.length) return;
       setHighlightUserId(segs[0].user_id);
@@ -227,25 +268,48 @@ export default function App() {
       );
       showToast(t('profile.replaying', { n: segs.length }));
     },
-    [showToast, t]
+    [clearReplay, showToast, t]
   );
+
+  // 卸载清理：中断在途 bbox 请求、清掉 replay / toast 定时器
+  useEffect(() => {
+    return () => {
+      bboxAbortRef.current?.abort();
+      clearReplay();
+      if (toastTimer.current != null) window.clearTimeout(toastTimer.current);
+    };
+  }, [clearReplay]);
 
   const afterDataChange = async (msg: string) => {
     setModal(null);
     await Promise.all([refreshMe(), refreshWorld()]);
-    if (selected) {
+    const sel = selectedRef.current;
+    if (sel) {
       try {
-        setSelected(await api.school(selected.school.qid));
+        setSelected(await api.school(sel.school.qid));
       } catch { /* ignore */ }
     }
     showToast(msg);
   };
 
   const logout = () => {
+    authLogout().catch(() => {});
     clearToken();
     setMe(null);
     setMyEnrollments([]);
     showToast(t('auth.loggedOut'));
+  };
+
+  // 未登录拦截：记住原意图（prefill 已提前存好），登录成功后自动续上
+  const guardedOpen = (kind: 'enroll' | 'story' | 'capsule', prepare: () => void) => {
+    prepare();
+    if (!me) {
+      setPendingModal(kind);
+      setModal('auth');
+      showToast(t('auth.continueHint'));
+      return;
+    }
+    setModal(kind);
   };
 
   const school = selected?.school ?? null;
@@ -284,11 +348,13 @@ export default function App() {
             ) : (
               <button className="btn" onClick={() => setModal('auth')}>{t('nav.login')}</button>
             )}
-            <button className="btn btn-primary" onClick={() => { setEnrollPrefill(null); setModal('enroll'); }}>
+            <button className="btn btn-primary" onClick={() => guardedOpen('enroll', () => setEnrollPrefill(null))}>
               {t('nav.lightUp')}
             </button>
           </div>
         </header>
+
+        {offline && <div className="offline-bar">{t('common.offline')}</div>}
 
         <main className="globe-area">
           <WorldGlobe
@@ -331,15 +397,20 @@ export default function App() {
               stories={selected.stories}
               me={me}
               onClose={() => setSelected(null)}
-              onEnrollHere={(s) => { setEnrollPrefill(s); setModal('enroll'); }}
-              onWriteStory={(s) => { setStoryPrefill(s); setModal('story'); }}
-              onBuryCapsule={(s) => { setCapsulePrefill(s.qid); setModal('capsule'); }}
-              onOpenUser={(id) => setProfileId(id)}
+              onEnrollHere={(s) => guardedOpen('enroll', () => setEnrollPrefill(s))}
+              onWriteStory={(s) => guardedOpen('story', () => setStoryPrefill(s))}
+              onBuryCapsule={(s) => guardedOpen('capsule', () => setCapsulePrefill(s.qid))}
+              onOpenUser={(id) => { setProfileId(id); clearReplay(); }}
               onDeleteStory={async (id) => {
                 try {
                   await api.deleteStory(id);
-                  await afterDataChange(t('profile.storyDeleted'));
-                } catch (e) { showToast((e as Error).message, true); }
+                } catch (e) {
+                  if ((e as { status?: number }).status !== 404) {
+                    showToast((e as Error).message, true);
+                    return;
+                  }
+                }
+                await afterDataChange(t('profile.storyDeleted'));
               }}
             />
           )}
@@ -347,12 +418,17 @@ export default function App() {
 
         {modal === 'auth' && (
           <AuthModal
-            onClose={() => setModal(null)}
+            onClose={() => { setModal(null); setPendingModal(null); }}
             onDone={async (u) => {
               setModal(null);
               setMe(u);
               await refreshMe();
               showToast(t('auth.welcome', { name: u.nickname }));
+              // 未登录时被拦截的意图：登录成功后自动打开原本要进的弹窗
+              if (pendingModal) {
+                setModal(pendingModal);
+                setPendingModal(null);
+              }
             }}
           />
         )}
@@ -387,28 +463,39 @@ export default function App() {
             key={`${profileId}-${profileRefresh}`}
             userId={profileId}
             me={me}
-            onClose={() => { setProfileId(null); replayTimers.current.forEach(clearTimeout); }}
+            onClose={() => { setProfileId(null); clearReplay(); }}
             onOpenSchool={(qid) => { setProfileId(null); openSchool(qid); }}
             onReplay={replay}
             onDeleteStory={async (id) => {
               try {
                 await api.deleteStory(id);
-                setProfileRefresh((k) => k + 1);
-                await Promise.all([refreshMe(), refreshWorld()]);
-                showToast(t('profile.storyDeleted'));
-              } catch (e) { showToast((e as Error).message, true); }
+              } catch (e) {
+                if ((e as { status?: number }).status !== 404) {
+                  showToast((e as Error).message, true);
+                  return;
+                }
+              }
+              setProfileRefresh((k) => k + 1);
+              await Promise.all([refreshMe(), refreshWorld()]);
+              showToast(t('profile.storyDeleted'));
             }}
             onDeleteEnrollment={async (id) => {
               try {
                 await api.deleteEnrollment(id);
-                setMyEnrollments((prev) => prev.filter((x) => x.id !== id));
-                setProfileRefresh((k) => k + 1);
-                await Promise.all([refreshMe(), refreshWorld()]);
-                if (selected) {
-                  try { setSelected(await api.school(selected.school.qid)); } catch { /* ignore */ }
+              } catch (e) {
+                if ((e as { status?: number }).status !== 404) {
+                  showToast((e as Error).message, true);
+                  return;
                 }
-                showToast(t('profile.enrollDeleted'));
-              } catch (e) { showToast((e as Error).message, true); }
+              }
+              setMyEnrollments((prev) => prev.filter((x) => x.id !== id));
+              setProfileRefresh((k) => k + 1);
+              await Promise.all([refreshMe(), refreshWorld()]);
+              const sel = selectedRef.current;
+              if (sel) {
+                try { setSelected(await api.school(sel.school.qid)); } catch { /* ignore */ }
+              }
+              showToast(t('profile.enrollDeleted'));
             }}
           />
         )}

@@ -146,23 +146,31 @@ async function fetchArea(region) {
   } catch (e) {
     console.log(`  区域单查询失败(${String(e.message).slice(0, 60)})，按类型拆分…`);
   }
-  // 2) 按类型拆分
+  // 2) 按类型拆分（失败逐类型记日志）
   const all = [];
   const failed = [];
+  let lastErr;
   for (const t of ['school', 'university', 'college', 'kindergarten']) {
     try {
       all.push(...parseElements(await overpass(queryArea(region.iso, `^${t}$`)), region.cc));
       await sleep(800);
-    } catch {
+    } catch (e) {
       failed.push(t);
+      lastErr = e;
+      console.log(`  类型 ${t} 查询失败: ${String(e.message).slice(0, 80)}`);
     }
   }
-  if (failed.length === 4 && region.fallbackBoxes) {
-    // 3) 收紧的 bbox 兜底（区域查询全失败时）
-    console.log('  区域查询全失败，用收紧 bbox 兜底…');
-    for (const b of region.fallbackBoxes) {
-      all.push(...(await fetchBox(b, region.cc)));
-      await sleep(800);
+  if (failed.length && failed.length < 4) console.log(`  按类型拆分部分失败: ${failed.join('/')}（该类型本轮缺数）`);
+  // 3) 全部类型失败才走收紧 bbox 兜底；无兜底则上抛，由 main 记入 failed 待重试
+  if (failed.length === 4) {
+    if (region.fallbackBoxes) {
+      console.log('  区域查询全失败，用收紧 bbox 兜底…');
+      for (const b of region.fallbackBoxes) {
+        all.push(...(await fetchBox(b, region.cc)));
+        await sleep(800);
+      }
+    } else {
+      throw lastErr ?? new Error('区域查询全失败');
     }
   }
   return all;
@@ -230,16 +238,38 @@ async function fetchBox(box, cc, depth = 0) {
       return all;
     }
     console.log(`    放弃 [${boxStr(box)}]: ${String(e.message).slice(0, 80)}`);
-    return [];
+    throw e; // 上抛给 main 记入 failed（不标 done，下次运行重试）
   }
 }
 
 async function main() {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+
+  // ---------- 简单文件锁：防止并发实例双写 schools.jsonl / progress ----------
+  const LOCK_FILE = path.join(DATA_DIR, 'fetch.lock');
+  let lockFd;
+  try {
+    lockFd = fs.openSync(LOCK_FILE, 'wx');
+  } catch {
+    console.error(`已有拉取进程在运行（${LOCK_FILE} 被占用），本次退出。`);
+    process.exit(1);
+  }
+  fs.writeSync(lockFd, String(process.pid));
+  const releaseLock = () => {
+    try { fs.closeSync(lockFd); } catch {}
+    try { fs.unlinkSync(LOCK_FILE); } catch {}
+  };
+  process.on('exit', releaseLock);
+  for (const sig of ['SIGINT', 'SIGTERM']) {
+    process.on(sig, () => { releaseLock(); process.exit(sig === 'SIGINT' ? 130 : 143); });
+  }
+
   const progress = fs.existsSync(PROGRESS_FILE)
     ? JSON.parse(fs.readFileSync(PROGRESS_FILE, 'utf8'))
-    : { done: [] };
+    : { done: [], failed: {} };
+  progress.done ??= [];
+  progress.failed ??= {};
   const doneSet = new Set(progress.done);
-  fs.mkdirSync(DATA_DIR, { recursive: true });
   let total = 0;
 
   for (const region of REGIONS) {
@@ -247,11 +277,17 @@ async function main() {
       const key = `${region.cc}:area`;
       if (doneSet.has(key)) continue;
       console.log(`\n===== ${region.name} (${region.cc}) ISO 区域 =====`);
-      const rows = await fetchArea(region);
-      if (rows.length) fs.appendFileSync(OUT, rows.map((r) => JSON.stringify(r)).join('\n') + '\n');
-      total += rows.length;
-      console.log(`  ${rows.length} 所 (本次累计 ${total})`);
-      progress.done.push(key);
+      try {
+        const rows = await fetchArea(region);
+        if (rows.length) fs.appendFileSync(OUT, rows.map((r) => JSON.stringify(r)).join('\n') + '\n');
+        total += rows.length;
+        console.log(`  ${rows.length} 所 (本次累计 ${total})`);
+        progress.done.push(key); // 成功才标 done
+        delete progress.failed[key];
+      } catch (e) {
+        progress.failed[key] = String(e.message).slice(0, 120); // 失败记档，下次运行重试
+        console.log(`  FAILED: ${String(e.message).slice(0, 120)}`);
+      }
       fs.writeFileSync(PROGRESS_FILE, JSON.stringify(progress));
       await sleep(2000);
       continue;
@@ -261,16 +297,24 @@ async function main() {
       const key = `${region.cc}:${i}:${region.boxes[i].join(',')}`;
       if (doneSet.has(key)) continue;
       process.stdout.write(`  [${i + 1}/${region.boxes.length}] [${region.boxes[i].join(',')}] … `);
-      const rows = await fetchBox(region.boxes[i], region.cc);
-      if (rows.length) fs.appendFileSync(OUT, rows.map((r) => JSON.stringify(r)).join('\n') + '\n');
-      total += rows.length;
-      console.log(`${rows.length} 所 (本次累计 ${total})`);
-      progress.done.push(key);
+      try {
+        const rows = await fetchBox(region.boxes[i], region.cc);
+        if (rows.length) fs.appendFileSync(OUT, rows.map((r) => JSON.stringify(r)).join('\n') + '\n');
+        total += rows.length;
+        console.log(`${rows.length} 所 (本次累计 ${total})`);
+        progress.done.push(key); // 成功才标 done
+        delete progress.failed[key];
+      } catch (e) {
+        progress.failed[key] = String(e.message).slice(0, 120); // 失败记档，下次运行重试
+        console.log(`FAILED: ${String(e.message).slice(0, 120)}`);
+      }
       fs.writeFileSync(PROGRESS_FILE, JSON.stringify(progress));
       await sleep(2000);
     }
   }
   console.log(`\n===== 完成：本次新增 ${total} 所 =====`);
+  const failedKeys = Object.keys(progress.failed);
+  if (failedKeys.length) console.log(`失败待重试: ${failedKeys.length} 个 → ${failedKeys.join(', ')}`);
 }
 
 main().catch((e) => {
