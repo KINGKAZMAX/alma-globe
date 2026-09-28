@@ -1,0 +1,18 @@
+{
+  "name": "world-campus",
+  "version": "1.0.0",
+  "private": true,
+  "description": "世界校园 —— 在 3D 地球上记录全世界的校园生活",
+  "scripts": {
+    "fetch:schools": "node scripts/fetch-schools-qlever.mjs",
+    "import:schools": "node scripts/import-schools.mjs",
+    "seed": "node scripts/seed.mjs",
+    "server": "npm run dev --prefix server",
+    "client": "npm run dev --prefix client",
+    "build": "npm run build --prefix client",
+    "start": "npm run start --prefix server",
+    "fetch:types": "node scripts/fetch-schools.mjs",
+    "fetch:schools:osm": "node scripts/fetch-schools-osm.mjs",
+    "fetch:schools:google": "node scripts/fetch-schools-google.mjs"
+  }
+}

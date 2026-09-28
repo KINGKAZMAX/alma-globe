@@ -1,0 +1,26 @@
+node_modules/
+dist/
+*.log
+.DS_Store
+
+# 原始数据（太大不入库；用 scripts/ 重新拉取）
+data/*.pbf
+data/*.geojson
+data/schools.jsonl
+data/*-progress.json
+data/schools-*.osm.pbf
+
+# SQLite 数据库（以 GitHub Release 资产分发，见 DEPLOY.md）
+server/data/
+
+# 全量点层（前端只用 overview-*；全量层可由 import 脚本重新生成）
+client/public/points/university.json
+client/public/points/college.json
+client/public/points/high.json
+client/public/points/secondary.json
+client/public/points/middle.json
+client/public/points/primary.json
+client/public/points/kindergarten.json
+client/public/points/school.json
+.zcode/
+.claude/
